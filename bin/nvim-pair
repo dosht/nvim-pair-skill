@@ -1,0 +1,425 @@
+#!/usr/bin/env bash
+# nvim-pair: drive a live Neovim running inside a tmux session over its
+# msgpack-RPC socket, so a human and an agent edit the same buffers in real time.
+#
+# Talks to nvim via `nvim --server <socket> --remote-*`. It is NOT screen-scraping:
+# the human's TUI and this tool are two clients of the same nvim process, so every
+# navigation/edit shows up instantly in the human's view.
+
+set -euo pipefail
+
+PROG="$(basename "$0")"
+
+# --- configuration knobs (overridable via env) ---------------------------------
+# Deterministic socket location used when WE create the session. On subsequent
+# calls discovery finds it trivially because the path is known.
+NVIM_PAIR_SOCKET_DIR="${NVIM_PAIR_SOCKET_DIR:-${TMPDIR:-/tmp}/nvim-pair}"
+# How long to wait (seconds) for a freshly-launched nvim to start listening.
+NVIM_PAIR_WAIT_SECS="${NVIM_PAIR_WAIT_SECS:-8}"
+
+die() { printf '%s: error: %s\n' "$PROG" "$*" >&2; exit 1; }
+note() { printf '%s\n' "$*" >&2; }
+
+need() { command -v "$1" >/dev/null 2>&1 || die "required tool not found: $1"; }
+
+require_base_tools() {
+  need tmux
+  need nvim
+  need lsof
+  need ps
+  need awk
+}
+
+deterministic_socket() { printf '%s/%s.sock' "$NVIM_PAIR_SOCKET_DIR" "$1"; }
+
+session_exists() {
+  tmux has-session -t "=$1" 2>/dev/null
+}
+
+# Collect the pids of the pane process and its whole subtree. The LISTENING RPC
+# socket belongs to the `nvim --embed` CHILD, not the parent nvim process, so we
+# must search descendants too.
+pane_pid_subtree() {
+  local session="$1" root
+  root="$(tmux list-panes -t "=$session" -F '#{pane_pid}' 2>/dev/null | head -n1)"
+  [ -n "$root" ] || return 1
+
+  # Build a ppid->pid map once, then BFS from root.
+  local snapshot frontier next acc
+  snapshot="$(ps -o pid,ppid -ax 2>/dev/null)"
+  frontier="$root"
+  acc="$root"
+  while [ -n "$frontier" ]; do
+    next=""
+    for p in $frontier; do
+      local kids
+      kids="$(printf '%s\n' "$snapshot" | awk -v pp="$p" '$2==pp {print $1}')"
+      for k in $kids; do
+        acc="$acc $k"
+        next="$next $k"
+      done
+    done
+    frontier="$next"
+  done
+  printf '%s\n' "$acc"
+}
+
+# Given a session, return the RPC socket path of the nvim running in its pane.
+discover_socket() {
+  local session="$1"
+  local pids csv socks
+  pids="$(pane_pid_subtree "$session")" || return 1
+  [ -n "$pids" ] || return 1
+  csv="$(printf '%s' "$pids" | tr ' ' '\n' | grep -E '^[0-9]+$' | paste -sd, -)"
+  [ -n "$csv" ] || return 1
+
+  # Unix-domain sockets owned by those pids. lsof lists the listening socket
+  # against the `nvim --embed` child (COMMAND column == nvim). We take its path
+  # (last field) and keep only existing socket files. The auto-generated name is
+  # nvim.<pid>.0, but an explicit `--listen <path>` can be anything, so we do NOT
+  # filter on the filename pattern.
+  socks="$(lsof -U -a -p "$csv" 2>/dev/null | awk '$1=="nvim" {print $NF}' | sort -u)"
+  socks="$(printf '%s\n' "$socks" | while IFS= read -r s; do [ -S "$s" ] && printf '%s\n' "$s"; done)"
+  [ -n "$socks" ] || return 1
+
+  local count
+  count="$(printf '%s\n' "$socks" | grep -c .)"
+  if [ "$count" -gt 1 ]; then
+    note "$PROG: multiple nvim sockets found in session '$session':"
+    printf '%s\n' "$socks" >&2
+    note "Pass an explicit --socket <path> to disambiguate."
+    return 2
+  fi
+  printf '%s\n' "$socks"
+}
+
+socket_alive() {
+  local sock="$1"
+  [ -S "$sock" ] || return 1
+  nvim --server "$sock" --remote-expr '1' >/dev/null 2>&1
+}
+
+wait_for_socket() {
+  local sock="$1" waited=0
+  while [ "$waited" -lt "$NVIM_PAIR_WAIT_SECS" ]; do
+    if socket_alive "$sock"; then return 0; fi
+    sleep 0.25
+    waited=$((waited + 1))
+  done
+  socket_alive "$sock"
+}
+
+# Resolve a socket from EITHER an explicit --socket override OR a tmux session.
+# Sets the global RESOLVED_SOCKET.
+RESOLVED_SOCKET=""
+resolve_socket() {
+  local session="${1:-}" explicit="${2:-}"
+  if [ -n "$explicit" ]; then
+    socket_alive "$explicit" || die "socket not listening (or not nvim): $explicit"
+    RESOLVED_SOCKET="$explicit"
+    return 0
+  fi
+  [ -n "$session" ] || die "need a tmux session name (--session) or an explicit --socket"
+  session_exists "$session" || die "tmux session '$session' does not exist (run '$PROG ensure-session $session' first)"
+
+  local sock rc
+  sock="$(discover_socket "$session")" && rc=0 || rc=$?
+  if [ "${rc:-0}" -ne 0 ] || [ -z "$sock" ]; then
+    [ "${rc:-0}" -eq 2 ] && exit 2
+    die "no listening nvim RPC socket found in session '$session' (is nvim running in its pane?)"
+  fi
+  socket_alive "$sock" || die "found socket but it is not responding: $sock"
+  RESOLVED_SOCKET="$sock"
+}
+
+# --- subcommands ----------------------------------------------------------------
+
+usage() {
+  cat <<'EOF'
+nvim-pair: drive a live Neovim inside a tmux session over its RPC socket.
+
+USAGE
+  nvim-pair <subcommand> [args]
+
+TARGETING (most verbs accept these)
+  --session <name>     tmux session to target (primary; socket auto-discovered)
+  --socket  <path>     explicit nvim RPC socket (override; skips discovery)
+
+SUBCOMMANDS
+  discover --session <name>
+        Print the nvim RPC socket path for an existing session.
+
+  ensure-session <name> [--cwd <dir>] [--socket <path>]
+        Ensure a detached tmux session <name> exists with nvim running.
+        Creates it (and launches `nvim --listen <deterministic-socket>`) if the
+        session is missing OR has no nvim in its pane. Prints the socket and how
+        to attach. Safe to call repeatedly (idempotent).
+
+  open    <target> <file> [--line N]
+        Open <file> in the live nvim (optionally jump to line N, centered).
+
+  goto    <target> --line N
+        Jump the cursor to line N (centered).
+
+  read    <target>
+        Print the current file's full buffer (exact text, no UI chrome).
+
+  read-range <target> --start N --end M
+        Print buffer lines N..M (1-based, inclusive).
+
+  cursor  <target>
+        Print "FILE:LINE:COL" for the current cursor position.
+
+  cmd     <target> -- <ex-command...>
+        Run an ex command, e.g.  cmd --session s -- write   (explicit saves only)
+
+  lua     <target> -- <lua-code...>
+        Run Lua via :lua, e.g.  lua --session s -- print(vim.fn.bufnr())
+
+  edit    <target> --start N --end M [--text STR | --stdin]
+        Replace buffer lines N..M (1-based inclusive) with STR (or stdin).
+        Use --start N --end N-1 form via --insert to insert without replacing.
+
+  insert  <target> --line N [--text STR | --stdin]
+        Insert text BEFORE 1-based line N (existing lines shift down).
+
+  capture <target>     (session only)
+        Print a plain-text screenshot of the tmux pane (shared-view fallback).
+
+  <target> is either  --session <name>  or  --socket <path>.
+
+SAFETY
+  Edits act on the LIVE, possibly-unsaved buffer. This tool NEVER auto-saves.
+  Saving happens ONLY when you explicitly run `cmd ... -- write` (or `:w`).
+EOF
+}
+
+# Parse the common targeting + flag soup. Populates globals:
+#   T_SESSION T_SOCKET T_LINE T_START T_END T_CWD T_TEXT T_STDIN T_REST(array)
+parse_common() {
+  T_SESSION=""; T_SOCKET=""; T_LINE=""; T_START=""; T_END=""
+  T_CWD=""; T_TEXT=""; T_STDIN=0; T_REST=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --session) T_SESSION="${2:-}"; shift 2 ;;
+      --socket)  T_SOCKET="${2:-}";  shift 2 ;;
+      --line)    T_LINE="${2:-}";    shift 2 ;;
+      --start)   T_START="${2:-}";   shift 2 ;;
+      --end)     T_END="${2:-}";     shift 2 ;;
+      --cwd)     T_CWD="${2:-}";     shift 2 ;;
+      --text)    T_TEXT="${2:-}";    shift 2 ;;
+      --stdin)   T_STDIN=1;          shift 1 ;;
+      --)        shift; T_REST=("$@"); break ;;
+      *)         T_REST+=("$1");     shift 1 ;;
+    esac
+  done
+}
+
+# nvim string escaping for --remote-expr / lua single-quoted contexts.
+lua_squote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/\\\\/\\\\\\\\/g; s/'/\\\\'/g")"; }
+
+remote_expr() { nvim --server "$RESOLVED_SOCKET" --remote-expr "$1"; }
+remote_send() { nvim --server "$RESOLVED_SOCKET" --remote-send "$1"; }
+
+cmd_discover() {
+  parse_common "$@"
+  require_base_tools
+  [ -n "$T_SESSION" ] || die "discover needs --session <name>"
+  resolve_socket "$T_SESSION" "$T_SOCKET"
+  printf '%s\n' "$RESOLVED_SOCKET"
+}
+
+cmd_ensure_session() {
+  # positional session name allowed: `ensure-session NAME`
+  local name=""
+  local rest=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --socket) T_SOCKET_PRE="${2:-}"; shift 2 ;;
+      --cwd)    T_CWD_PRE="${2:-}";    shift 2 ;;
+      -*)       rest+=("$1"); shift ;;
+      *)        if [ -z "$name" ]; then name="$1"; else rest+=("$1"); fi; shift ;;
+    esac
+  done
+  require_base_tools
+  [ -n "$name" ] || die "ensure-session needs a session name"
+  local cwd="${T_CWD_PRE:-$PWD}"
+  local sock="${T_SOCKET_PRE:-$(deterministic_socket "$name")}"
+
+  if session_exists "$name"; then
+    if discover_socket "$name" >/dev/null 2>&1; then
+      local existing
+      existing="$(discover_socket "$name")"
+      note "$PROG: session '$name' already has nvim listening."
+      printf '%s\n' "$existing"
+      note "Attach with:  tmux attach -t $name"
+      return 0
+    fi
+    note "$PROG: session '$name' exists but no nvim in its pane; launching nvim."
+    tmux send-keys -t "=$name" "exec nvim --listen '$sock'" C-m
+  else
+    mkdir -p "$NVIM_PAIR_SOCKET_DIR"
+    rm -f "$sock" 2>/dev/null || true
+    note "$PROG: creating detached tmux session '$name' (cwd: $cwd)."
+    tmux new-session -d -s "$name" -c "$cwd" "nvim --listen '$sock'"
+  fi
+
+  if ! wait_for_socket "$sock"; then
+    die "nvim did not start listening at $sock within ${NVIM_PAIR_WAIT_SECS}s"
+  fi
+  printf '%s\n' "$sock"
+  note "$PROG: nvim ready. Attach with:  tmux attach -t $name"
+}
+
+cmd_open() {
+  # open <target...> <file> [--line N]; <file> is the first non-flag REST arg
+  parse_common "$@"
+  require_base_tools
+  resolve_socket "$T_SESSION" "$T_SOCKET"
+  local file="${T_REST[0]:-}"
+  [ -n "$file" ] || die "open needs a <file> argument"
+  remote_send "<Esc>:edit $file<CR>" >/dev/null
+  if [ -n "$T_LINE" ]; then
+    remote_send ":$T_LINE<CR>zz" >/dev/null
+  fi
+  note "$PROG: opened $file${T_LINE:+ at line $T_LINE}"
+}
+
+cmd_goto() {
+  parse_common "$@"
+  require_base_tools
+  resolve_socket "$T_SESSION" "$T_SOCKET"
+  [ -n "$T_LINE" ] || die "goto needs --line N"
+  remote_send "<Esc>:$T_LINE<CR>zz" >/dev/null
+  note "$PROG: cursor at line $T_LINE"
+}
+
+cmd_read() {
+  parse_common "$@"
+  require_base_tools
+  resolve_socket "$T_SESSION" "$T_SOCKET"
+  remote_expr 'luaeval('"'"'table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")'"'"')'
+}
+
+cmd_read_range() {
+  parse_common "$@"
+  require_base_tools
+  resolve_socket "$T_SESSION" "$T_SOCKET"
+  [ -n "$T_START" ] && [ -n "$T_END" ] || die "read-range needs --start N --end M (1-based, inclusive)"
+  local s=$((T_START - 1)) e=$((T_END))
+  remote_expr "luaeval('table.concat(vim.api.nvim_buf_get_lines(0, _A[1], _A[2], false), \"\\n\")', [$s, $e])"
+}
+
+cmd_cursor() {
+  parse_common "$@"
+  require_base_tools
+  resolve_socket "$T_SESSION" "$T_SOCKET"
+  remote_expr 'expand("%:p") . ":" . line(".") . ":" . col(".")'
+  printf '\n'
+}
+
+cmd_cmd() {
+  parse_common "$@"
+  require_base_tools
+  resolve_socket "$T_SESSION" "$T_SOCKET"
+  [ "${#T_REST[@]}" -gt 0 ] || die "cmd needs an ex command after --"
+  local ex="${T_REST[*]}"
+  remote_send "<Esc>:${ex}<CR>" >/dev/null
+  note "$PROG: ran ex command :$ex"
+}
+
+cmd_lua() {
+  parse_common "$@"
+  require_base_tools
+  resolve_socket "$T_SESSION" "$T_SOCKET"
+  [ "${#T_REST[@]}" -gt 0 ] || die "lua needs lua code after --"
+  local code="${T_REST[*]}"
+  remote_send "<Esc>:lua ${code}<CR>" >/dev/null
+  note "$PROG: ran lua: $code"
+}
+
+read_text_arg() {
+  if [ "$T_STDIN" -eq 1 ]; then cat; else printf '%s' "$T_TEXT"; fi
+}
+
+cmd_edit() {
+  parse_common "$@"
+  require_base_tools
+  resolve_socket "$T_SESSION" "$T_SOCKET"
+  [ -n "$T_START" ] && [ -n "$T_END" ] || die "edit needs --start N --end M (1-based, inclusive)"
+  local text; text="$(read_text_arg)"
+  local s=$((T_START - 1)) e=$((T_END))
+  # Build a Lua list of replacement lines and splice via nvim_buf_set_lines.
+  local luatext
+  luatext="$(printf '%s' "$text" | nvim_lua_string_list)"
+  local lua="vim.api.nvim_buf_set_lines(0, $s, $e, false, $luatext)"
+  remote_send "<Esc>:lua ${lua}<CR>" >/dev/null
+  note "$PROG: replaced lines $T_START..$T_END (buffer not saved)"
+}
+
+cmd_insert() {
+  parse_common "$@"
+  require_base_tools
+  resolve_socket "$T_SESSION" "$T_SOCKET"
+  [ -n "$T_LINE" ] || die "insert needs --line N (insert before this 1-based line)"
+  local text; text="$(read_text_arg)"
+  local at=$((T_LINE - 1))
+  local luatext
+  luatext="$(printf '%s' "$text" | nvim_lua_string_list)"
+  local lua="vim.api.nvim_buf_set_lines(0, $at, $at, false, $luatext)"
+  remote_send "<Esc>:lua ${lua}<CR>" >/dev/null
+  note "$PROG: inserted before line $T_LINE (buffer not saved)"
+}
+
+# Convert stdin text into a Lua table literal of lines: {"a","b",...}
+nvim_lua_string_list() {
+  awk '
+    BEGIN { printf "{" }
+    {
+      line=$0
+      gsub(/\\/, "\\\\", line)
+      gsub(/"/, "\\\"", line)
+      if (NR>1) printf ","
+      printf "\"%s\"", line
+    }
+    END {
+      if (NR==0) printf "\"\""
+      printf "}"
+    }
+  '
+}
+
+cmd_capture() {
+  parse_common "$@"
+  require_base_tools
+  [ -n "$T_SESSION" ] || die "capture needs --session <name> (pane screenshot is tmux-only)"
+  session_exists "$T_SESSION" || die "tmux session '$T_SESSION' does not exist"
+  # capture-pane wants a pane target, not a bare session; "=name:" resolves to
+  # the active pane of the exact session.
+  tmux capture-pane -t "=$T_SESSION:" -p
+}
+
+# --- dispatch -------------------------------------------------------------------
+main() {
+  local sub="${1:-}"
+  [ -n "$sub" ] || { usage; exit 0; }
+  shift || true
+  case "$sub" in
+    discover)        cmd_discover "$@" ;;
+    ensure-session)  cmd_ensure_session "$@" ;;
+    open)            cmd_open "$@" ;;
+    goto)            cmd_goto "$@" ;;
+    read)            cmd_read "$@" ;;
+    read-range)      cmd_read_range "$@" ;;
+    cursor)          cmd_cursor "$@" ;;
+    cmd)             cmd_cmd "$@" ;;
+    lua)             cmd_lua "$@" ;;
+    edit)            cmd_edit "$@" ;;
+    insert)          cmd_insert "$@" ;;
+    capture)         cmd_capture "$@" ;;
+    -h|--help|help)  usage ;;
+    *)               die "unknown subcommand: $sub (try '$PROG --help')" ;;
+  esac
+}
+
+main "$@"
